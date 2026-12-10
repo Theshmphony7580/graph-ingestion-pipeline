@@ -1,0 +1,2 @@
+class GraphWriter:
+    pass
