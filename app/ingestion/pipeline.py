@@ -3,23 +3,33 @@ from pathlib import Path
 from langchain_core.documents import Document
 
 from app.ingestion.chunker import Chunker
+from app.ingestion.claim_validator import ClaimValidator
+from app.ingestion.entity_extractor import EntityExtractor
+from app.ingestion.normalizer import Normalizer
 from app.ingestion.pdf_extractor import PDFExtractor
 from app.ingestion.validator import Validator
+from app.schemas.claims import NormalizedDocumentGraph, ValidationResult
 from app.schemas.documents import ExtractedPage, PDFExtractionResult, ProcessedFile
 
 
 class IngestionPipeline:
-    """Orchestrates PDF validation/storage, page-preserving extraction, and chunking."""
+    """Orchestrates PDF processing, chunking, extraction, validation, and normalization."""
 
     def __init__(
         self,
         validator: Validator | None = None,
         extractor: PDFExtractor | None = None,
         chunker: Chunker | None = None,
+        entity_extractor: EntityExtractor | None = None,
+        claim_validator: ClaimValidator | None = None,
+        normalizer: Normalizer | None = None,
     ) -> None:
         self.validator = validator or Validator()
         self.extractor = extractor or PDFExtractor()
         self.chunker = chunker or Chunker()
+        self.entity_extractor = entity_extractor
+        self.claim_validator = claim_validator or ClaimValidator()
+        self.normalizer = normalizer or Normalizer()
 
     def _resolve_chunker(
         self,
@@ -152,3 +162,73 @@ class IngestionPipeline:
             active_chunker=active_chunker,
         )
         return processed_file, chunk_docs
+
+    def extract_validate_normalize(
+        self,
+        extraction: PDFExtractionResult,
+        source_key: str | None = None,
+        candidate_hint: str | None = None,
+    ) -> tuple[list[ValidationResult], NormalizedDocumentGraph]:
+        """Run Steps 4-6 (LLM extraction, validation, normalization) over PDF chunks."""
+        active_extractor = self.entity_extractor or EntityExtractor()
+        raw_extractions = active_extractor.extract_document_chunks(
+            chunks=extraction.chunks,
+            candidate_hint=candidate_hint,
+        )
+        validation_results = self.claim_validator.validate_document_chunks(
+            extracted_chunks=raw_extractions,
+            candidate_hint=candidate_hint,
+        )
+        resolved_source_key = source_key or extraction.file.doc_id
+        normalized_graph = self.normalizer.normalize_document(
+            doc_id=extraction.file.doc_id,
+            source_key=resolved_source_key,
+            validation_results=validation_results,
+        )
+        return validation_results, normalized_graph
+
+    def ingest_resume_bytes(
+        self,
+        content: bytes,
+        filename: str,
+        content_type: str | None = None,
+        source_key: str | None = None,
+        candidate_hint: str | None = None,
+        chunk_size: int | None = None,
+        chunk_overlap: int | None = None,
+    ) -> tuple[PDFExtractionResult, NormalizedDocumentGraph]:
+        """Run Steps 1-6 end-to-end from uploaded PDF bytes."""
+        extraction = self.process_bytes(
+            content=content,
+            filename=filename,
+            content_type=content_type,
+            chunk_size=chunk_size,
+            chunk_overlap=chunk_overlap,
+        )
+        _, graph = self.extract_validate_normalize(
+            extraction=extraction,
+            source_key=source_key,
+            candidate_hint=candidate_hint,
+        )
+        return extraction, graph
+
+    def ingest_resume_file(
+        self,
+        file_path: Path | str,
+        source_key: str | None = None,
+        candidate_hint: str | None = None,
+        chunk_size: int | None = None,
+        chunk_overlap: int | None = None,
+    ) -> tuple[PDFExtractionResult, NormalizedDocumentGraph]:
+        """Run Steps 1-6 end-to-end from a local PDF path."""
+        extraction = self.process_file(
+            file_path=file_path,
+            chunk_size=chunk_size,
+            chunk_overlap=chunk_overlap,
+        )
+        _, graph = self.extract_validate_normalize(
+            extraction=extraction,
+            source_key=source_key,
+            candidate_hint=candidate_hint,
+        )
+        return extraction, graph
