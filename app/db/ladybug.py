@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from pathlib import Path
 import threading
 
+from fastapi import Depends, Request
 import ladybug as lb
 
 from app.core.config import settings
@@ -82,3 +83,26 @@ class LadybugDatabase:
             db = _DISK_DATABASES.pop(key, None)
             if db is not None:
                 db.close()
+
+    def ping(self) -> bool:
+        """Verify LadybugDB responsiveness by running a lightweight query."""
+        with self.connection(ensure_schema=True) as conn:
+            rows = conn.execute("RETURN 1 AS ok").rows_as_dict().get_all()
+        return bool(rows and rows[0].get("ok") == 1)
+
+
+def get_ladybug_db(request: Request) -> LadybugDatabase:
+    """Resolve the active LadybugDatabase from FastAPI app state or current settings."""
+    configured_path = str(settings.graph_database_path)
+    state_db = getattr(request.app.state, "db", None)
+    if isinstance(state_db, LadybugDatabase) and state_db.database_path == configured_path:
+        return state_db
+    return LadybugDatabase(configured_path)
+
+
+def get_db_connection(
+    db: LadybugDatabase = Depends(get_ladybug_db),
+) -> Iterator[lb.Connection]:
+    """FastAPI dependency yielding a schema-ready LadybugDB connection."""
+    with db.connection(ensure_schema=True) as conn:
+        yield conn

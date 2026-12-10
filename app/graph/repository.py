@@ -4,6 +4,7 @@ from typing import Any
 import ladybug as lb
 
 from app.ingestion.normalizer import Normalizer
+from app.schemas.documents import StoredDocumentRecord
 from app.schemas.entities import EntityType
 from app.schemas.queries import (
     AlignmentQueryRequest,
@@ -12,6 +13,7 @@ from app.schemas.queries import (
     CandidateProjectSummary,
     CandidateSkillMatch,
     EvidenceCitation,
+    GraphStatsResponse,
     SkillSearchRequest,
 )
 
@@ -474,3 +476,48 @@ class GraphRepository:
             projects=projects,
             evidence=evidence,
         )
+
+    def list_documents(
+        self,
+        status: str | None = None,
+        limit: int = 100,
+    ) -> list[StoredDocumentRecord]:
+        """List persisted Document records stored in LadybugDB."""
+        where_clause = "WHERE d.status = $status" if status else ""
+        params: dict[str, Any] = {"limit": limit}
+        if status:
+            params["status"] = status
+
+        rows = self._query_rows(
+            f"""
+            MATCH (d:Document)
+            {where_clause}
+            RETURN d.doc_id AS doc_id,
+                   d.source_key AS source_key,
+                   d.filename AS filename,
+                   d.sha256 AS sha256,
+                   d.document_version AS document_version,
+                   d.status AS status,
+                   d.created_at AS created_at
+            ORDER BY d.created_at DESC, d.document_version DESC
+            LIMIT $limit
+            """,
+            params,
+        )
+        return [StoredDocumentRecord(**row) for row in rows]
+
+    def get_graph_stats(self) -> GraphStatsResponse:
+        """Return node and active-claim counts across the LadybugDB graph."""
+        queries = {
+            "documents": "MATCH (n:Document) RETURN COUNT(n) AS c",
+            "active_documents": "MATCH (n:Document) WHERE n.status = 'processed' RETURN COUNT(n) AS c",
+            "chunks": "MATCH (n:Chunk) RETURN COUNT(n) AS c",
+            "entities": "MATCH (n:Entity) RETURN COUNT(n) AS c",
+            "claims": "MATCH (n:Claim) RETURN COUNT(n) AS c",
+            "valid_claims": "MATCH (n:Claim) WHERE n.validation_status = 'valid' RETURN COUNT(n) AS c",
+        }
+        counts = {
+            field: int(self._query_rows(cypher)[0]["c"])
+            for field, cypher in queries.items()
+        }
+        return GraphStatsResponse(**counts)

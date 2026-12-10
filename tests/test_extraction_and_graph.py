@@ -437,10 +437,13 @@ class TestEndToEndIngestionAndGraphQueries(unittest.TestCase):
             try:
                 with db.connection(ensure_schema=True) as conn:
                     writer = GraphWriter(conn)
-                    writer.write_document_graph(alice_ext, alice_graph)
-                    writer.write_document_graph(bob_ext, bob_graph)
-                    # Idempotent re-write should succeed cleanly
-                    writer.write_document_graph(alice_ext, alice_graph)
+                    w_alice = writer.write_document_graph(alice_ext, alice_graph)
+                    w_bob = writer.write_document_graph(bob_ext, bob_graph)
+                    # Idempotent re-write should skip cleanly
+                    w_dup = writer.write_document_graph(alice_ext, alice_graph)
+                    self.assertFalse(w_alice.skipped_duplicate)
+                    self.assertFalse(w_bob.skipped_duplicate)
+                    self.assertTrue(w_dup.skipped_duplicate)
 
                     repo = GraphRepository(conn)
 
@@ -501,43 +504,45 @@ class TestEndToEndIngestionAndGraphQueries(unittest.TestCase):
 
                 # 5. FastAPI full app router checks
                 client = TestClient(app)
-                self.assertEqual(client.get("/api/v1/health").status_code, 200)
-
-                val_resp = client.post(
-                    "/api/v1/entities/validate-and-normalize",
-                    json={
-                        "doc_id": "doc-test",
-                        "source_key": "cand-test",
-                        "chunk_id": "doc-test-chunk-0",
-                        "page_number": 1,
-                        "chunk_content": "Alice knows ReactJS and Postgres.",
-                        "extraction": {
-                            "candidate_name": "Alice",
-                            "entities": [
-                                {"name": "Alice", "entity_type": "PERSON"},
-                                {"name": "ReactJS", "entity_type": "SKILL"},
-                            ],
-                            "claims": [
-                                {
-                                    "subject": "Alice",
-                                    "subject_type": "PERSON",
-                                    "predicate": "HAS_SKILL",
-                                    "object": "ReactJS",
-                                    "object_type": "SKILL",
-                                    "evidence": "Alice knows ReactJS",
-                                    "confidence": 0.9,
-                                }
-                            ],
-                        },
-                    },
-                )
-                self.assertEqual(val_resp.status_code, 200, val_resp.text)
-                val_json = val_resp.json()
-                self.assertEqual(
-                    val_json["normalized"]["claims"][0]["object_name"], "React"
-                )
-
                 with patch.object(graph_api.settings, "graph_database_path", str(db_path)):
+                    health_resp = client.get("/api/v1/health")
+                    self.assertEqual(health_resp.status_code, 200)
+                    self.assertEqual(health_resp.json()["database"], "connected")
+
+                    val_resp = client.post(
+                        "/api/v1/entities/validate-and-normalize",
+                        json={
+                            "doc_id": "doc-test",
+                            "source_key": "cand-test",
+                            "chunk_id": "doc-test-chunk-0",
+                            "page_number": 1,
+                            "chunk_content": "Alice knows ReactJS and Postgres.",
+                            "extraction": {
+                                "candidate_name": "Alice",
+                                "entities": [
+                                    {"name": "Alice", "entity_type": "PERSON"},
+                                    {"name": "ReactJS", "entity_type": "SKILL"},
+                                ],
+                                "claims": [
+                                    {
+                                        "subject": "Alice",
+                                        "subject_type": "PERSON",
+                                        "predicate": "HAS_SKILL",
+                                        "object": "ReactJS",
+                                        "object_type": "SKILL",
+                                        "evidence": "Alice knows ReactJS",
+                                        "confidence": 0.9,
+                                    }
+                                ],
+                            },
+                        },
+                    )
+                    self.assertEqual(val_resp.status_code, 200, val_resp.text)
+                    val_json = val_resp.json()
+                    self.assertEqual(
+                        val_json["normalized"]["claims"][0]["object_name"], "React"
+                    )
+
                     align_resp = client.post(
                         "/api/v1/graph/align",
                         json={

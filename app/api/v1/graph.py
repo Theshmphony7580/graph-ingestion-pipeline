@@ -1,9 +1,8 @@
-from collections.abc import Iterator
-
 from fastapi import APIRouter, Depends, HTTPException, Query
+import ladybug as lb
 
-from app.core.config import settings
-from app.db.ladybug import LadybugDatabase
+from app.core.config import settings  # noqa: F401 - re-exported for test overrides
+from app.db.ladybug import get_db_connection
 from app.graph.repository import GraphRepository
 from app.schemas.queries import (
     AlignmentQueryRequest,
@@ -11,17 +10,26 @@ from app.schemas.queries import (
     CandidateProfile,
     CandidateProjectSummary,
     CandidateSkillMatch,
+    GraphStatsResponse,
     SkillSearchRequest,
 )
 
 router = APIRouter(prefix="/graph", tags=["graph"])
 
 
-def get_graph_repository() -> Iterator[GraphRepository]:
-    """Yield a GraphRepository backed by the configured LadybugDB instance."""
-    db = LadybugDatabase(settings.graph_database_path)
-    with db.connection(ensure_schema=True) as conn:
-        yield GraphRepository(conn)
+def get_graph_repository(
+    conn: lb.Connection = Depends(get_db_connection),
+) -> GraphRepository:
+    """Build a GraphRepository backed by the request's LadybugDB connection."""
+    return GraphRepository(conn)
+
+
+@router.get("/stats", response_model=GraphStatsResponse)
+def get_graph_stats(
+    repo: GraphRepository = Depends(get_graph_repository),
+) -> GraphStatsResponse:
+    """Return node and valid-claim counts in the connected LadybugDB database."""
+    return repo.get_graph_stats()
 
 
 @router.post("/search/skills", response_model=list[CandidateSkillMatch])

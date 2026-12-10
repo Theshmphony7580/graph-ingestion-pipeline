@@ -67,6 +67,17 @@ class CandidateAlignmentResult(BaseModel):
     evidence: list[EvidenceCitation] = Field(default_factory=list)
 
 
+class GraphStatsResponse(BaseModel):
+    """Node and active-record counts for the connected LadybugDB graph."""
+
+    documents: int = Field(ge=0)
+    active_documents: int = Field(ge=0)
+    chunks: int = Field(ge=0)
+    entities: int = Field(ge=0)
+    claims: int = Field(ge=0)
+    valid_claims: int = Field(ge=0)
+
+
 class CandidateProfile(BaseModel):
     """Full resume graph dossier for one candidate."""
 
@@ -78,3 +89,14 @@ class CandidateProfile(BaseModel):
     domains: list[str] = Field(default_factory=list)
     projects: list[CandidateProjectSummary] = Field(default_factory=list)
     evidence: list[EvidenceCitation] = Field(default_factory=list)
+
+
+class GraphStatsResponse(BaseModel):
+    """Node and active-record counts for the connected LadybugDB graph."""
+
+    documents: int = Field(ge=0)
+    active_documents: int = Field(ge=0)
+    chunks: int = Field(ge=0)
+    entities: int = Field(ge=0)
+    claims: int = Field(ge=0)
+    valid_claims: int = Field(ge=0)

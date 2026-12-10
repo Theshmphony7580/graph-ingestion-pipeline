@@ -15,6 +15,7 @@ class ClaimValidationStatus(str, Enum):
 
     VALID = "valid"
     REJECTED = "rejected"
+    SUPERSEDED = "superseded"
 
 
 class RejectionReason(str, Enum):
@@ -86,3 +87,29 @@ class NormalizedDocumentGraph(BaseModel):
     chunk_graphs: list[NormalizedChunkGraph] = Field(default_factory=list)
     rejected_claims_count: int = Field(default=0, ge=0)
     rejected_claims: list[RejectedClaim] = Field(default_factory=list)
+
+
+class GraphWriteResult(BaseModel):
+    """Summary returned by GraphWriter after writing a normalized resume graph."""
+
+    doc_id: str
+    source_key: str
+    document_version: int = Field(ge=1)
+    status: str
+    skipped_duplicate: bool = False
+    superseded_doc_ids: list[str] = Field(default_factory=list)
+    chunks_written: int = Field(default=0, ge=0)
+    entities_written: int = Field(default=0, ge=0)
+    claims_written: int = Field(default=0, ge=0)
+    relationships_written: int = Field(default=0, ge=0)
+    duration_ms: float = Field(default=0.0, ge=0.0)
+
+
+class GraphDeleteResult(BaseModel):
+    """Summary returned after deleting a document subgraph and orphan entities."""
+
+    doc_id: str
+    deleted: bool
+    claims_deleted: int = Field(default=0, ge=0)
+    chunks_deleted: int = Field(default=0, ge=0)
+    orphan_entities_deleted: int = Field(default=0, ge=0)
