@@ -1,16 +1,21 @@
+import logging
+import math
+
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 import ladybug as lb
 
 from app.core.config import settings
 from app.db.ladybug import get_db_connection
 from app.graph.repository import GraphRepository
-from app.ingestion.entity_extractor import EntityExtractor
+from app.ingestion.entity_extractor import EntityExtractor, LLMExtractionError, LLMRateLimitError
 from app.ingestion.graph_writer import GraphWriter
 from app.ingestion.pdf_extractor import PDFExtractionError
 from app.ingestion.pipeline import IngestionPipeline
 from app.ingestion.validator import PDFValidationError
 from app.schemas.claims import GraphDeleteResult
 from app.schemas.documents import DocumentIngestResponse, PDFExtractionResult, StoredDocumentRecord
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/documents", tags=["documents"])
 
@@ -112,10 +117,25 @@ async def ingest_document(
             write_result=run_result.write_result,
         )
     except PDFValidationError as exc:
+        logger.warning("PDF validation failed for '%s': %s", file.filename, exc)
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     except (PDFExtractionError, ValueError) as exc:
+        logger.warning("PDF processing failed for '%s': %s", file.filename, exc)
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except LLMRateLimitError as exc:
+        logger.error("Rate limit during ingest of '%s': %s", file.filename, exc)
+        headers = (
+            {"Retry-After": str(max(1, math.ceil(exc.retry_after_seconds)))}
+            if exc.retry_after_seconds is not None
+            else None
+        )
+        raise HTTPException(status_code=429, detail=str(exc), headers=headers) from exc
+    except LLMExtractionError as exc:
+        status = exc.status_code if 400 <= exc.status_code < 600 else 502
+        logger.error("LLM extraction error (%s) for '%s': %s", status, file.filename, exc)
+        raise HTTPException(status_code=status, detail=str(exc)) from exc
     except RuntimeError as exc:
+        logger.error("Runtime configuration error for '%s': %s", file.filename, exc)
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     finally:
         await file.close()

@@ -8,6 +8,7 @@ dependencies = [
     "fastapi>=0.166.0",
     "ladybug>=0.23.1",
     "langchain-core>=1.9.3",
+    "langchain-groq>=1.2.1",
     "langchain-text-splitters>=1.2.0",
     "pydantic-settings>=2.16.4",
     "pypdf>=7.3.1",

@@ -7,11 +7,18 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 from langchain_core.runnables import RunnableLambda
 
+from app.api.v1 import documents as documents_api
 from app.api.v1 import graph as graph_api
+from app.core import config as app_config
 from app.db.ladybug import LadybugDatabase
 from app.graph.repository import GraphRepository
 from app.ingestion.claim_validator import ClaimValidator
-from app.ingestion.entity_extractor import EntityExtractor, create_chat_model
+from app.ingestion.entity_extractor import (
+    EntityExtractor,
+    LLMExtractionError,
+    LLMRateLimitError,
+    create_chat_model,
+)
 from app.ingestion.graph_writer import GraphWriter
 from app.ingestion.normalizer import Normalizer
 from app.ingestion.pipeline import IngestionPipeline
@@ -130,6 +137,238 @@ class TestEntityExtractor(unittest.TestCase):
     def test_unsupported_provider_raises_value_error(self) -> None:
         with self.assertRaises(ValueError):
             create_chat_model(provider="unknown_provider", model="x")
+
+    def test_creates_groq_chat_model_and_binds_structured_output(self) -> None:
+        from langchain_groq import ChatGroq
+
+        with (
+            patch.object(app_config.settings, "llm_provider", "groq"),
+            patch.object(app_config.settings, "llm_model", "openai/gpt-oss-120b"),
+            patch.object(app_config.settings, "llm_max_tokens", 2048),
+            patch.object(app_config.settings, "llm_reasoning_effort", None),
+            patch.object(app_config.settings, "llm_structured_method", None),
+            patch.object(app_config.settings, "groq_api_key", "gsk-test-key"),
+        ):
+            model = create_chat_model()
+            self.assertIsInstance(model, ChatGroq)
+            self.assertEqual(model.model_name, "openai/gpt-oss-120b")
+            self.assertEqual(model.max_tokens, 2048)
+            self.assertEqual(model.reasoning_effort, "low")
+            self.assertIsNone(model.reasoning_format)
+            self.assertEqual(model.max_retries, 0)
+
+            ext = EntityExtractor(llm=model)
+            self.assertEqual(ext._resolve_structured_method(model), "json_schema")
+            chain = ext._get_chain()
+            resp_fmt = chain.steps[1].kwargs["response_format"]
+            self.assertEqual(resp_fmt["type"], "json_schema")
+            self.assertTrue(resp_fmt["json_schema"]["strict"])
+            schema_text = str(resp_fmt["json_schema"]["schema"])
+            for forbidden in ("minLength", "minimum", "maximum", "'default'"):
+                self.assertNotIn(forbidden, schema_text)
+
+            with self.assertRaises(ValueError):
+                create_chat_model(provider="groq", model="openai/gpt-oss-120b", reasoning_effort="none")
+
+            qwen_model = create_chat_model(provider="groq", model="qwen/qwen3.8-27b")
+            self.assertEqual(qwen_model.reasoning_effort, "none")
+            self.assertEqual(qwen_model.max_tokens, 2048)
+            qwen_ext = EntityExtractor(llm=qwen_model)
+            qwen_chain = qwen_ext._get_chain()
+            self.assertEqual(qwen_ext._resolve_structured_method(qwen_model), "json_mode")
+            self.assertEqual(
+                qwen_chain.steps[1].kwargs["response_format"], {"type": "json_object"}
+            )
+
+    def test_tolerant_dict_sanitization_drops_single_bad_enum_item(self) -> None:
+        bad_dict = {
+            "candidate_name": "Vasudev",
+            "entities": [
+                {"name": "Vasudev", "entity_type": "PERSON"},
+                {"name": "Python", "entity_type": "SKILE"},
+                {"name": "FastAPI", "entity_type": "SKILL"},
+            ],
+            "claims": [
+                {
+                    "subject": "Vasudev",
+                    "subject_type": "PERSON",
+                    "predicate": "HAS_SKILL",
+                    "object": "FastAPI",
+                    "object_type": "SKILL",
+                    "evidence": "FastAPI backend",
+                    "confidence": 0.9,
+                },
+                {
+                    "subject": "Vasudev",
+                    "subject_type": "PERSON",
+                    "predicate": "BAD_PRED",
+                    "object": "FastAPI",
+                    "object_type": "SKILL",
+                    "evidence": "FastAPI backend",
+                    "confidence": 0.9,
+                },
+            ],
+        }
+        extractor = EntityExtractor(structured_chain=RunnableLambda(lambda _: bad_dict))
+        with self.assertLogs("app.ingestion.entity_extractor", level="WARNING"):
+            res = extractor.extract_chunk(_make_chunk("Vasudev FastAPI backend"))
+        self.assertEqual([e.name for e in res.entities], ["Vasudev", "FastAPI"])
+        self.assertEqual(len(res.claims), 1)
+        self.assertEqual(res.claims[0].object, "FastAPI")
+
+    def test_function_calling_400_falls_back_to_json_mode(self) -> None:
+        class _FuncCall400(Exception):
+            status_code = 400
+            body = {
+                "error": {
+                    "message": "Failed to call a function. Please adjust your prompt.",
+                    "failed_generation": "<tool_call>{bad}</tool_call>",
+                }
+            }
+
+        class _FallbackCapableLLM:
+            def __init__(self) -> None:
+                self.methods: list[str] = []
+
+            def with_structured_output(self, schema: type, method: str = "function_calling"):
+                self.methods.append(method)
+                if method == "function_calling":
+                    return RunnableLambda(lambda _: (_ for _ in ()).throw(_FuncCall400("400")))
+                return RunnableLambda(
+                    lambda _: ExtractionResult(
+                        candidate_name="Arush",
+                        entities=[ExtractedEntity(name="Arush", entity_type=EntityType.PERSON)],
+                        claims=[],
+                    )
+                )
+
+        model = _FallbackCapableLLM()
+        extractor = EntityExtractor(llm=model, structured_method="function_calling")
+        with self.assertLogs("app.ingestion.entity_extractor", level="WARNING") as logs:
+            result = extractor.extract_chunk(_make_chunk("Arush resume text."))
+
+        self.assertEqual(model.methods, ["function_calling", "json_mode"])
+        self.assertEqual(result.candidate_name, "Arush")
+        self.assertTrue(any("failed_generation=<tool_call>{bad}</tool_call>" in m for m in logs.output))
+
+    def test_rate_limit_permanent_fails_fast_and_logs_error(self) -> None:
+        class _QuotaExceededError(Exception):
+            status_code = 429
+            body = {
+                "error": {
+                    "message": (
+                        "Request too large for model `qwen/qwen3.8-27b` on output tokens per minute (OTPM): "
+                        "Limit 1000, Requested 2019. The request's expected output tokens exceed the enforced limit"
+                    )
+                }
+            }
+
+        calls = 0
+        sleeps: list[float] = []
+
+        def _fail_once(_: object) -> ExtractionResult:
+            nonlocal calls
+            calls += 1
+            raise _QuotaExceededError("429")
+
+        extractor = EntityExtractor(
+            structured_chain=RunnableLambda(_fail_once),
+            max_retries=2,
+            sleep_fn=sleeps.append,
+        )
+        chunk = _make_chunk("Alice knows Python.")
+
+        with self.assertLogs("app.ingestion.entity_extractor", level="ERROR") as logs:
+            with self.assertRaises(LLMRateLimitError) as ctx:
+                extractor.extract_chunk(chunk)
+
+        self.assertEqual(calls, 1)
+        self.assertEqual(sleeps, [])
+        self.assertEqual(ctx.exception.status_code, 429)
+        self.assertTrue(any("Limit 1000, Requested 2019" in msg for msg in logs.output))
+
+    def test_transient_rate_limit_retries_and_succeeds(self) -> None:
+        class _TransientRateLimit(Exception):
+            status_code = 429
+            body = {
+                "error": {
+                    "message": "Limit 1000, Used 750, Requested 400. Please try again in 1.2s."
+                }
+            }
+
+        calls = 0
+        sleeps: list[float] = []
+
+        def _flaky(_: object) -> ExtractionResult:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise _TransientRateLimit("429")
+            return ExtractionResult(
+                candidate_name="Alice",
+                entities=[ExtractedEntity(name="Alice", entity_type=EntityType.PERSON)],
+                claims=[],
+            )
+
+        extractor = EntityExtractor(
+            structured_chain=RunnableLambda(_flaky),
+            max_retries=2,
+            sleep_fn=sleeps.append,
+        )
+        with self.assertLogs("app.ingestion.entity_extractor", level="WARNING") as logs:
+            result = extractor.extract_chunk(_make_chunk("Alice"))
+
+        self.assertEqual(calls, 2)
+        self.assertEqual(sleeps, [1.2])
+        self.assertEqual(result.candidate_name, "Alice")
+        self.assertTrue(any("retrying in 1.20s" in msg for msg in logs.output))
+
+    def test_auth_error_maps_to_llm_extraction_error_and_api_returns_429(self) -> None:
+        class _AuthError(Exception):
+            status_code = 401
+            body = {"error": {"message": "Invalid API Key"}}
+
+        extractor = EntityExtractor(
+            structured_chain=RunnableLambda(lambda _: (_ for _ in ()).throw(_AuthError("401"))),
+            max_retries=1,
+        )
+        with self.assertLogs("app.ingestion.entity_extractor", level="ERROR"):
+            with self.assertRaises(LLMExtractionError) as ctx:
+                extractor.extract_chunk(_make_chunk("Alice"))
+        self.assertEqual(ctx.exception.status_code, 401)
+
+        # Verify API maps LLMRateLimitError cleanly to HTTP 429 with Retry-After header
+        pdf_bytes = _build_pdf_bytes(["Alice knows Python."])
+
+        class _RateLimitExtractor(EntityExtractor):
+            def extract_document_chunks(self, chunks, candidate_hint=None):
+                raise LLMRateLimitError("Rate limit exceeded", retry_after_seconds=4.2)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            db_path = tmp_path / "err_api.lbdb"
+            db_handle = LadybugDatabase(db_path)
+            app.dependency_overrides[documents_api.get_entity_extractor] = (
+                lambda: _RateLimitExtractor()
+            )
+            try:
+                with (
+                    patch.object(app_config.settings, "upload_dir", str(tmp_path / "uploads")),
+                    patch.object(app_config.settings, "graph_database_path", str(db_path)),
+                    self.assertLogs("app.api.v1.documents", level="ERROR") as api_logs,
+                ):
+                    client = TestClient(app)
+                    resp = client.post(
+                        "/api/v1/documents/ingest",
+                        files={"file": ("alice.pdf", pdf_bytes, "application/pdf")},
+                    )
+                    self.assertEqual(resp.status_code, 429)
+                    self.assertEqual(resp.headers.get("retry-after"), "5")
+                    self.assertIn("Rate limit exceeded", resp.json()["detail"])
+                    self.assertTrue(any("Rate limit during ingest" in m for m in api_logs.output))
+            finally:
+                app.dependency_overrides.clear()
+                db_handle.close()
 
 
 class TestClaimValidator(unittest.TestCase):
